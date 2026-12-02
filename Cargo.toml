@@ -44,3 +44,14 @@ regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+# These two suites exercise the feature-gated LSP surface (`diagnostics` /
+# `lsp` modules): without the `lsp` feature they must be skipped by cargo,
+# not compiled into a wall of unresolved imports.
+[[test]]
+name = "registry_contract"
+required-features = ["lsp"]
+
+[[test]]
+name = "lsp_live_fixtures"
+required-features = ["lsp"]

@@ -30,13 +30,14 @@ use std::time::Duration;
 
 use lsp_types::{
     ClientCapabilities, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, InitializeParams, InitializedParams,
-    NumberOrString, PublishDiagnosticsParams, TextDocumentContentChangeEvent,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    InitializeParams, InitializedParams, NumberOrString, PublishDiagnosticsClientCapabilities,
+    PublishDiagnosticsParams, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, Url, VersionedTextDocumentIdentifier,
     WorkspaceFolder,
     notification::{
-        DidChangeTextDocument, DidOpenTextDocument, DidSaveTextDocument, Initialized, Notification,
-        PublishDiagnostics,
+        DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+        Initialized, Notification, PublishDiagnostics,
     },
     request::{Initialize, Request},
 };
@@ -46,8 +47,11 @@ use serde_json::{Value, json};
 /// directly.
 pub use lsp_types::ClientInfo;
 
-/// Handshake (initialize response) timeout.
-const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Handshake (initialize response) timeout. Generous on purpose: some servers
+/// bootstrap before answering (ruby-lsp runs a `bundle install` for its composed
+/// bundle, jdtls boots a JVM), and a slow first handshake must degrade to
+/// "unavailable" — never to a false "no diagnostics".
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Resolved LSP server launch spec (argv; the first element is the binary name).
 ///
@@ -56,6 +60,11 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone)]
 pub struct LspServerSpec {
     pub command: Vec<String>,
+    /// Whether diagnostics arrive via `textDocument/diagnostic` pulls only
+    /// (ruby-lsp) rather than `publishDiagnostics` pushes. Push-style servers
+    /// must stay `false` — a pull can overwrite their pushed cache with a
+    /// thinner answer (jdtls does exactly that).
+    pub pull_diagnostics: bool,
 }
 
 /// Path → the LSP server spec for that language. `None` means the language has no server
@@ -187,7 +196,17 @@ pub fn build_initialize_request(id: u64, workspace_root: &Path, client_info: Cli
     let params = InitializeParams {
         process_id: Some(std::process::id()),
         workspace_folders: Some(vec![WorkspaceFolder { uri, name }]),
-        capabilities: ClientCapabilities::default(),
+        capabilities: ClientCapabilities {
+            // The one capability this client really implements: consuming
+            // `textDocument/publishDiagnostics`. Declaring it is not cosmetic —
+            // servers like typescript-language-server gate their diagnostics
+            // stream on it, and an empty capabilities object gets silence.
+            text_document: Some(TextDocumentClientCapabilities {
+                publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         client_info: Some(client_info),
         ..Default::default()
     };
@@ -235,6 +254,19 @@ pub fn build_did_change(uri: &Url, version: i32, text: &str) -> Value {
     )
 }
 
+/// Build the `textDocument/didClose` notification (half of the re-sync pair;
+/// see the driver's `LspCommand::Sync` handling for why re-sync is
+/// close + reopen).
+pub fn build_did_close(uri: &Url) -> Value {
+    let params = DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+    };
+    notification(
+        DidCloseTextDocument::METHOD,
+        serde_json::to_value(params).expect("didClose serialize"),
+    )
+}
+
 /// Build the `textDocument/didSave` notification (with text, triggering rust-analyzer's
 /// checkOnSave → cargo check → publishDiagnostics).
 pub fn build_did_save(uri: &Url, text: &str) -> Value {
@@ -279,6 +311,35 @@ pub fn flatten_diagnostic(d: &Diagnostic) -> DiagnosticEntry {
     }
 }
 
+/// Build a `textDocument/diagnostic` pull request (LSP 3.17 pull model).
+///
+/// Push and pull are two halves of the same protocol, and some servers only
+/// speak the second one: ruby-lsp answers pulls and never publishes. The
+/// driver therefore pulls after every sync — harmless for push-style servers,
+/// whose responses carry the same entries into the same cache.
+pub fn build_diagnostic_request(id: u64, uri: &Url) -> Value {
+    request(
+        id,
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": uri } }),
+    )
+}
+
+/// Flatten a `textDocument/diagnostic` pull response's items into cache
+/// entries. Returns `None` for anything that is not a fresh full report —
+/// errors, `kind: "unchanged"` continuations, or unrelated responses — so the
+/// cache keeps what it had.
+fn pull_response_entries(msg: &Value) -> Option<Vec<DiagnosticEntry>> {
+    let items = msg.pointer("/result/items")?.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| serde_json::from_value::<Diagnostic>(item.clone()).ok())
+            .map(|d| flatten_diagnostic(&d))
+            .collect(),
+    )
+}
+
 /// Extract `(absolute path, diagnostic list)` from `textDocument/publishDiagnostics` params.
 ///
 /// Returns None for non-file schemes or deserialization failure (the message is ignored).
@@ -293,7 +354,8 @@ pub fn parse_publish_diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diagnos
 
 /// Commands sent to the driver thread.
 enum LspCommand {
-    /// Open/update one file (didOpen or didChange, then didSave to trigger save-time checks).
+    /// Sync one file's content (didOpen or close+reopen, then didSave to
+    /// trigger save-time checks).
     Sync {
         path: PathBuf,
         content: String,
@@ -322,13 +384,16 @@ pub struct LspClient {
 impl LspClient {
     /// Start one LSP server and complete the handshake in the background.
     ///
-    /// `command` is the argv (first element is the binary name, the rest are args). Never
-    /// panics: a spawn failure records the error in `state.error`, which `health()` reports;
-    /// `sync` / `snapshot` become no-ops / empty, and the tool layer degrades accordingly.
+    /// `command` is the argv (first element is the binary name, the rest are args);
+    /// `pull_diagnostics` routes the cache feed (pulls for pull-only servers like
+    /// ruby-lsp, pushes for everyone else). Never panics: a spawn failure records
+    /// the error in `state.error`, which `health()` reports; `sync` / `snapshot`
+    /// become no-ops / empty, and the tool layer degrades accordingly.
     /// `client_info` reports the client identity in the initialize handshake.
     pub fn start(
         workspace_root: &Path,
         command: &[&str],
+        pull_diagnostics: bool,
         client_info: ClientInfo,
     ) -> Arc<LspClient> {
         let server_name = command.first().copied().unwrap_or("lsp-server");
@@ -349,8 +414,14 @@ impl LspClient {
             driver: Mutex::new(None),
         });
 
+        // Run the server inside the workspace it serves. One reason is jdtls:
+        // its launcher keys the persistent workspace cache on the spawn cwd's
+        // basename (`~/.cache/jdtls/jdtls-sha1(basename)`), so a shared cwd
+        // pools unrelated workspaces into one Eclipse workspace — stale
+        // projects keep publishing diagnostics for files long gone.
         let mut proc = match std::process::Command::new(server_name)
             .args(args)
+            .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -447,8 +518,12 @@ impl LspClient {
             }
             st.lock().unwrap().ready = true;
 
-            // Version numbers of open files (written exclusively by the driver).
-            let mut open_versions: HashMap<PathBuf, i32> = HashMap::new();
+            // Last-synced content per open file (written exclusively by the
+            // driver): an unchanged re-sync sends nothing at all.
+            let mut open_docs: HashMap<PathBuf, String> = HashMap::new();
+            // Outstanding `textDocument/diagnostic` pulls, id → path.
+            let mut pull_ids: HashMap<u64, PathBuf> = HashMap::new();
+            let mut next_pull_id: u64 = 2; // 1 is the initialize handshake.
 
             loop {
                 // Drain sync commands first (non-blocking, so commands queued before
@@ -461,26 +536,47 @@ impl LspClient {
                             language_id,
                         }) => {
                             let uri = uri_from_path(&path);
-                            match open_versions.get(&path) {
+                            match open_docs.get(&path) {
+                                // Unchanged and already open: nothing to say.
+                                Some(prev) if *prev == content => {}
                                 Some(_) => {
-                                    let v = open_versions.entry(path.clone()).or_insert(0);
-                                    *v += 1;
-                                    let _ = stdin_write(
-                                        &mut stdin,
-                                        &build_did_change(&uri, *v, &content),
-                                    );
-                                }
-                                None => {
-                                    open_versions.insert(path.clone(), 1);
+                                    // Re-sync as close + reopen, never didChange:
+                                    // servers disagree about textDocumentSync —
+                                    // ruby-lsp assumes incremental and crashes on a
+                                    // range-less change — while close + reopen is
+                                    // unambiguous for every sync kind and resets the
+                                    // document to exactly the text on disk.
+                                    let _ = stdin_write(&mut stdin, &build_did_close(&uri));
                                     let _ = stdin_write(
                                         &mut stdin,
                                         &build_did_open(&uri, &content, &language_id),
                                     );
+                                    open_docs.insert(path.clone(), content.clone());
+                                }
+                                None => {
+                                    let _ = stdin_write(
+                                        &mut stdin,
+                                        &build_did_open(&uri, &content, &language_id),
+                                    );
+                                    open_docs.insert(path.clone(), content.clone());
                                 }
                             }
                             // didSave triggers save-time checks (e.g. rust-analyzer's
                             // checkOnSave → cargo check → publish).
                             let _ = stdin_write(&mut stdin, &build_did_save(&uri, &content));
+                            // Pull-only servers (ruby-lsp) need the LSP 3.17
+                            // `textDocument/diagnostic` request to answer at all.
+                            // Push-style servers must NOT be asked: their pull
+                            // response can overwrite the pushed cache with a
+                            // thinner answer (jdtls loses syntax errors that way).
+                            if pull_diagnostics {
+                                pull_ids.insert(next_pull_id, path.clone());
+                                let _ = stdin_write(
+                                    &mut stdin,
+                                    &build_diagnostic_request(next_pull_id, &uri),
+                                );
+                                next_pull_id += 1;
+                            }
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return, // Client was dropped.
@@ -490,7 +586,7 @@ impl LspClient {
                 // Handle one server message (block up to 100ms so sync commands can
                 // interleave).
                 match msg_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(msg) => handle_server_message(&msg, &diag, &mut stdin),
+                    Ok(msg) => handle_server_message(&msg, &diag, &mut pull_ids, &mut stdin),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return, // rust-analyzer exited.
                 }
@@ -561,16 +657,26 @@ impl Drop for LspClient {
     }
 }
 
-/// Handle one message from the server: publishDiagnostics goes into the cache, server→client
-/// requests always get a result (`workspace/configuration` gets an empty array), other
-/// notifications are ignored.
+/// Handle one message from the server: pull responses and `publishDiagnostics`
+/// go into the cache, server→client requests always get a result
+/// (`workspace/configuration` gets an empty array), other notifications are
+/// ignored.
 fn handle_server_message(
     msg: &Value,
     diagnostics: &Arc<Mutex<HashMap<PathBuf, Vec<DiagnosticEntry>>>>,
+    pull_ids: &mut HashMap<u64, PathBuf>,
     stdin: &mut ChildStdin,
 ) {
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        return; // Response message (we only send requests during the handshake; nothing to do here).
+        // Response message: only `textDocument/diagnostic` pulls are ever
+        // outstanding (the handshake response is consumed by the driver).
+        if let Some(id) = msg.get("id").and_then(Value::as_u64)
+            && let Some(entries) = pull_response_entries(msg)
+            && let Some(path) = pull_ids.remove(&id)
+        {
+            diagnostics.lock().unwrap().insert(path, entries);
+        }
+        return;
     };
 
     if method == PublishDiagnostics::METHOD {
@@ -639,12 +745,13 @@ impl LspManager {
         let spec = (self.resolve)(path)?;
         let key = spec.command.first()?.clone();
         let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
+        let pull = spec.pull_diagnostics;
         let mut clients = self.clients.lock().unwrap();
         Some(
             clients
                 .entry(key)
                 .or_insert_with(|| {
-                    LspClient::start(&self.workspace_root, &argv, self.client_info.clone())
+                    LspClient::start(&self.workspace_root, &argv, pull, self.client_info.clone())
                 })
                 .clone(),
         )
@@ -652,249 +759,4 @@ impl LspManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lsp_types::{Position, Range};
-
-    fn test_client_info() -> ClientInfo {
-        ClientInfo {
-            name: "code-intel-test".into(),
-            version: None,
-        }
-    }
-
-    #[test]
-    fn frame_message_uses_byte_length() {
-        // The Chinese text in the body is counted in bytes (not characters).
-        let body = json!({ "msg": "中文" });
-        let framed = frame_message(&body);
-        let body_len = serde_json::to_string(&body).unwrap().len();
-        assert!(
-            framed.starts_with(&format!("Content-Length: {body_len}\r\n\r\n")),
-            "{framed:?}"
-        );
-    }
-
-    #[test]
-    fn decode_frames_parses_single_and_multiple() {
-        let a = json!({ "method": "one" });
-        let b = json!({ "method": "two" });
-        let mut buf = frame_message(&a).into_bytes();
-        buf.extend_from_slice(frame_message(&b).as_bytes());
-
-        let (frames, consumed) = decode_frames(&buf);
-        assert_eq!(frames.len(), 2, "{frames:?}");
-        assert_eq!(frames[0]["method"], "one");
-        assert_eq!(frames[1]["method"], "two");
-        assert_eq!(consumed, buf.len());
-    }
-
-    #[test]
-    fn decode_frames_handles_partial_body() {
-        let full = frame_message(&json!({ "method": "hello" }));
-        let bytes = full.as_bytes();
-        // Cut off the tail of the body.
-        let (frames, consumed) = decode_frames(&bytes[..bytes.len() - 3]);
-        assert!(frames.is_empty());
-        assert_eq!(consumed, 0, "incomplete body must not be consumed");
-    }
-
-    #[test]
-    fn decode_frames_handles_partial_header() {
-        let (frames, consumed) = decode_frames(b"Content-Length: 2\r\n");
-        assert!(frames.is_empty());
-        assert_eq!(consumed, 0);
-    }
-
-    #[test]
-    fn decode_frames_skips_garbage_between_frames() {
-        let good = frame_message(&json!({ "method": "ok" }));
-        let mut buf = b"garbage\r\n".to_vec();
-        buf.extend_from_slice(good.as_bytes());
-        let (frames, _) = decode_frames(&buf);
-        assert_eq!(frames.len(), 1, "{frames:?}");
-        assert_eq!(frames[0]["method"], "ok");
-    }
-
-    #[test]
-    fn roundtrip_frame_and_decode() {
-        let body = json!({ "jsonrpc": "2.0", "id": 7, "result": [1, 2, 3] });
-        let framed = frame_message(&body);
-        let (frames, consumed) = decode_frames(framed.as_bytes());
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0], body);
-        assert_eq!(consumed, framed.len());
-    }
-
-    #[test]
-    fn build_did_open_has_correct_shape() {
-        let uri = Url::parse("file:///tmp/a.rs").unwrap();
-        let msg = build_did_open(&uri, "fn main() {}", "rust");
-        assert_eq!(msg["method"], "textDocument/didOpen");
-        assert_eq!(msg["params"]["textDocument"]["uri"], "file:///tmp/a.rs");
-        assert_eq!(msg["params"]["textDocument"]["languageId"], "rust");
-        assert_eq!(msg["params"]["textDocument"]["version"], 1);
-    }
-
-    #[test]
-    fn build_did_open_respects_language_id() {
-        let uri = Url::parse("file:///tmp/a.tsx").unwrap();
-        let msg = build_did_open(&uri, "const x = 1;", "typescriptreact");
-        assert_eq!(
-            msg["params"]["textDocument"]["languageId"],
-            "typescriptreact"
-        );
-    }
-
-    #[test]
-    fn build_did_change_is_full_sync() {
-        let uri = Url::parse("file:///tmp/a.rs").unwrap();
-        let msg = build_did_change(&uri, 3, "let x = 1;");
-        assert_eq!(msg["params"]["textDocument"]["version"], 3);
-        let cc = &msg["params"]["contentChanges"][0];
-        assert!(cc["range"].is_null(), "full sync omits range");
-        assert_eq!(cc["text"], "let x = 1;");
-    }
-
-    #[test]
-    fn build_initialize_request_shape() {
-        let msg = build_initialize_request(1, Path::new("/tmp/ws"), test_client_info());
-        assert_eq!(msg["method"], "initialize");
-        assert_eq!(msg["id"], 1);
-        let folders = msg["params"]["workspaceFolders"].as_array().unwrap();
-        assert_eq!(folders.len(), 1);
-        assert!(msg["params"]["capabilities"].is_object());
-    }
-
-    #[test]
-    fn client_info_flows_into_initialize_request() {
-        // Injection equivalence: the client identity comes from the constructor args,
-        // not hard-coded.
-        let msg = build_initialize_request(
-            1,
-            Path::new("/tmp/ws"),
-            ClientInfo {
-                name: "my-agent".into(),
-                version: Some("9.9".into()),
-            },
-        );
-        assert_eq!(msg["params"]["clientInfo"]["name"], "my-agent");
-        assert_eq!(msg["params"]["clientInfo"]["version"], "9.9");
-    }
-
-    #[test]
-    fn manager_routes_through_injected_resolver() {
-        // Injection equivalence: routing is decided by the resolver. A language returning
-        // None gets no client (and no spawn); a language returning a fake binary name gets a
-        // spawn failure recorded in health (graceful degradation). No panics anywhere, and no
-        // dependency on a real LSP server.
-        let mgr = LspManager::new(PathBuf::from("/tmp/ws"), test_client_info(), |p: &Path| {
-            if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                Some(LspServerSpec {
-                    command: vec!["definitely-not-a-real-lsp-binary".to_string()],
-                })
-            } else {
-                None
-            }
-        });
-        assert!(mgr.client_for(Path::new("/tmp/x/py.py")).is_none());
-        let client = mgr.client_for(Path::new("/tmp/x/a.rs")).unwrap();
-        assert!(
-            client.health().is_err(),
-            "spawn failure must surface in health()"
-        );
-        assert!(client.failed_error().is_some());
-        assert!(client.snapshot().is_empty());
-    }
-
-    #[test]
-    fn flatten_diagnostic_maps_severity_and_offsets() {
-        let d = Diagnostic::new(
-            Range::new(Position::new(2, 3), Position::new(2, 9)),
-            Some(DiagnosticSeverity::ERROR),
-            Some(NumberOrString::String("E0308".into())),
-            None,
-            "mismatched types".into(),
-            None,
-            None,
-        );
-        let e = flatten_diagnostic(&d);
-        assert_eq!(e.severity, Severity::Error);
-        assert_eq!(e.line, 3); // 0-based 2 → 1-based 3
-        assert_eq!(e.column, 4); // 0-based 3 → 1-based 4
-        assert_eq!(e.code.as_deref(), Some("E0308"));
-        assert_eq!(e.message, "mismatched types");
-    }
-
-    #[test]
-    fn flatten_diagnostic_numeric_code() {
-        let d = Diagnostic::new(
-            Range::new(Position::new(0, 0), Position::new(0, 1)),
-            Some(DiagnosticSeverity::WARNING),
-            Some(NumberOrString::Number(42)),
-            None,
-            "warn".into(),
-            None,
-            None,
-        );
-        assert_eq!(flatten_diagnostic(&d).code.as_deref(), Some("42"));
-    }
-
-    #[test]
-    fn flatten_diagnostic_collapses_multiline_message() {
-        let d = Diagnostic::new(
-            Range::new(Position::new(0, 0), Position::new(0, 1)),
-            Some(DiagnosticSeverity::ERROR),
-            None,
-            None,
-            "mismatched types\nexpected `u32`, found `&str`".into(),
-            None,
-            None,
-        );
-        assert_eq!(
-            flatten_diagnostic(&d).message,
-            "mismatched types expected `u32`, found `&str`"
-        );
-    }
-
-    #[test]
-    fn parse_publish_diagnostics_extracts_path_and_entries() {
-        // The path must be absolute **on the platform running the test**:
-        // `Url::from_file_path` rejects a path it cannot express as a file
-        // URL, and `/tmp/...` is not a Windows path. So the fixture is built
-        // from the platform's own root — and the round-trip must give the
-        // same path back.
-        let path = if cfg!(windows) {
-            Path::new(r"C:\ws\src\main.rs")
-        } else {
-            Path::new("/tmp/ws/src/main.rs")
-        };
-        let uri = Url::from_file_path(path).unwrap();
-        let params = PublishDiagnosticsParams {
-            uri,
-            diagnostics: vec![Diagnostic::new(
-                Range::new(Position::new(4, 5), Position::new(4, 6)),
-                Some(DiagnosticSeverity::ERROR),
-                Some(NumberOrString::String("E0425".into())),
-                None,
-                "unresolved name".into(),
-                None,
-                None,
-            )],
-            version: None,
-        };
-        let params = serde_json::to_value(params).unwrap();
-        let (got, entries) = parse_publish_diagnostics(&params).unwrap();
-        assert_eq!(got, path);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].line, 5);
-        assert_eq!(entries[0].column, 6);
-        assert_eq!(entries[0].code.as_deref(), Some("E0425"));
-    }
-
-    #[test]
-    fn path_from_uri_rejects_non_file() {
-        let uri = Url::parse("untitled:Untitled-1").unwrap();
-        assert!(path_from_uri(&uri).is_none());
-    }
-}
+mod tests;

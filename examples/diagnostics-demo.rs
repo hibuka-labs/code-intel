@@ -46,6 +46,7 @@ fn main() {
         |p: &Path| {
             lang::lsp_spec_for_path(&p.to_string_lossy()).map(|spec| LspServerSpec {
                 command: spec.command.iter().map(|s| s.to_string()).collect(),
+                pull_diagnostics: spec.pull_diagnostics,
             })
         },
     ));

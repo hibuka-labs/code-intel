@@ -18,13 +18,18 @@ use std::path::Path;
 use serde_json::Value;
 
 /// Optional LSP diagnostics server for a language. `None` means no LSP support —
-/// the `diagnostics` tool degrades gracefully. (Java's `jdtls` needs a project
-/// import step, so it's left out for now.)
+/// the `diagnostics` tool degrades gracefully.
 #[derive(Debug, Clone)]
 pub struct LspSpec {
-    /// Server argv (binary + args), e.g. `["rust-analyzer"]` or
-    /// `["typescript-language-server", "--stdio"]`.
+    /// Server argv (binary + args), e.g. `["rust-analyzer"]`,
+    /// `["typescript-language-server", "--stdio"]`, or `["intelephense", "--stdio"]`.
     pub command: &'static [&'static str],
+    /// Whether diagnostics arrive only via `textDocument/diagnostic` pulls
+    /// (LSP 3.17) instead of `publishDiagnostics` pushes. ruby-lsp is the
+    /// pull-only case — it never pushes. Leave `false` for push-style servers:
+    /// asking a push server to pull is not harmless, it can overwrite the
+    /// pushed cache with a thinner answer (jdtls does exactly that).
+    pub pull_diagnostics: bool,
 }
 
 /// Per-language knowledge. Pure data — no I/O.
@@ -61,14 +66,21 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         verify_command: Some("cargo check"),
         lsp: Some(LspSpec {
             command: &["rust-analyzer"],
+            pull_diagnostics: false,
         }),
     },
     LanguageSpec {
         extensions: &["java"],
         manifests: &["pom.xml", "build.gradle", "build.gradle.kts"],
         verify_command: Some("mvn -q compile"),
-        // jdtls needs a project import step; deferred.
-        lsp: None,
+        // jdtls runs without a project import (loose-file mode) and reports
+        // **syntax errors only** there ("non-project file, only syntax errors
+        // are reported", in its own words). Type errors and deeper analysis
+        // depend on a project import, which stays deferred (E-lsp.md §3.2).
+        lsp: Some(LspSpec {
+            command: &["jdtls"],
+            pull_diagnostics: false,
+        }),
     },
     LanguageSpec {
         extensions: &["ts", "tsx"],
@@ -76,6 +88,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         verify_command: Some("npx tsc --noEmit"),
         lsp: Some(LspSpec {
             command: &["typescript-language-server", "--stdio"],
+            pull_diagnostics: false,
         }),
     },
     LanguageSpec {
@@ -86,6 +99,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         verify_command: None,
         lsp: Some(LspSpec {
             command: &["typescript-language-server", "--stdio"],
+            pull_diagnostics: false,
         }),
     },
     LanguageSpec {
@@ -94,6 +108,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         verify_command: Some("make"),
         lsp: Some(LspSpec {
             command: &["clangd"],
+            pull_diagnostics: false,
         }),
     },
     LanguageSpec {
@@ -104,6 +119,7 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         verify_command: Some("make"),
         lsp: Some(LspSpec {
             command: &["clangd"],
+            pull_diagnostics: false,
         }),
     },
     LanguageSpec {
@@ -112,7 +128,40 @@ pub static LANGUAGES: &[LanguageSpec] = &[
         // No compile layer: Python is interpreted. `mypy` is a type check but
         // not a compile step — keeping it out of the evidence surface.
         verify_command: None,
-        lsp: None,
+        lsp: Some(LspSpec {
+            command: &["pylsp"],
+            pull_diagnostics: false,
+        }),
+    },
+    LanguageSpec {
+        extensions: &["go"],
+        manifests: &["go.mod"],
+        verify_command: Some("go build ./..."),
+        lsp: Some(LspSpec {
+            command: &["gopls"],
+            pull_diagnostics: false,
+        }),
+    },
+    LanguageSpec {
+        extensions: &["rb"],
+        manifests: &["Gemfile"],
+        // No compile layer: `ruby -c` is a syntax check, not a compile pass —
+        // the same honesty rule as Python and JS.
+        verify_command: None,
+        lsp: Some(LspSpec {
+            command: &["ruby-lsp"],
+            pull_diagnostics: true,
+        }),
+    },
+    LanguageSpec {
+        extensions: &["php"],
+        manifests: &["composer.json"],
+        // No compile layer: `php -l` is a lint pass, not a compile pass.
+        verify_command: None,
+        lsp: Some(LspSpec {
+            command: &["intelephense", "--stdio"],
+            pull_diagnostics: false,
+        }),
     },
 ];
 
@@ -147,6 +196,10 @@ pub fn lsp_language_id(path: &str) -> Option<&'static str> {
         "jsx" => "javascriptreact",
         "c" | "h" => "c",
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "py" => "python",
+        "go" => "go",
+        "rb" => "ruby",
+        "php" => "php",
         _ => return None,
     })
 }
@@ -214,8 +267,8 @@ pub fn table_verify_command(root: &Path) -> Option<&'static str> {
 
 // ── Project-level resolution ────────────────────────────────────────────────
 //
-// "Which command does *this* project verify with?" cannot be answered from a
-// five-row table keyed by file extension: a pnpm monorepo is not
+// "Which command does *this* project verify with?" cannot be answered from the
+// registry keyed by file extension: a pnpm monorepo is not
 // `npx tsc --noEmit`, a Gradle build is not `mvn`, and a Cargo workspace root
 // must check every member or a green light says nothing about the crate the
 // model just edited. So the answer is looked up in three places, most specific
@@ -570,6 +623,7 @@ mod tests {
         assert_eq!(verify_command_for("Foo.java"), Some("mvn -q compile"));
         assert_eq!(verify_command_for("a.ts"), Some("npx tsc --noEmit"));
         assert_eq!(verify_command_for("a.cpp"), Some("make"));
+        assert_eq!(verify_command_for("a.go"), Some("go build ./..."));
     }
 
     #[test]
@@ -578,6 +632,9 @@ mod tests {
         assert_eq!(verify_command_for("a.js"), None);
         assert_eq!(verify_command_for("b.jsx"), None);
         assert_eq!(verify_command_for("c.py"), None);
+        // `ruby -c` / `php -l` are syntax/lint passes, not compile passes.
+        assert_eq!(verify_command_for("d.rb"), None);
+        assert_eq!(verify_command_for("e.php"), None);
         // Non-code is not a compile-layer question at all.
         assert_eq!(verify_command_for("README.md"), None);
     }
@@ -835,6 +892,10 @@ mod tests {
         assert_eq!(lsp_language_id("a.jsx"), Some("javascriptreact"));
         assert_eq!(lsp_language_id("a.cpp"), Some("cpp"));
         assert_eq!(lsp_language_id("a.h"), Some("c"));
+        assert_eq!(lsp_language_id("a.py"), Some("python"));
+        assert_eq!(lsp_language_id("a.go"), Some("go"));
+        assert_eq!(lsp_language_id("a.rb"), Some("ruby"));
+        assert_eq!(lsp_language_id("a.php"), Some("php"));
         assert_eq!(lsp_language_id("README.md"), None);
     }
 
@@ -849,7 +910,13 @@ mod tests {
             "typescript-language-server"
         );
         assert_eq!(lsp_spec_for_path("a.cpp").unwrap().command[0], "clangd");
-        // Java deferred: no LSP server registered.
-        assert!(lsp_spec_for_path("a.java").is_none());
+        assert_eq!(lsp_spec_for_path("a.py").unwrap().command[0], "pylsp");
+        assert_eq!(lsp_spec_for_path("a.java").unwrap().command[0], "jdtls");
+        assert_eq!(lsp_spec_for_path("a.go").unwrap().command[0], "gopls");
+        assert_eq!(lsp_spec_for_path("a.rb").unwrap().command[0], "ruby-lsp");
+        assert_eq!(
+            lsp_spec_for_path("a.php").unwrap().command[0],
+            "intelephense"
+        );
     }
 }

@@ -125,6 +125,7 @@ fn lsp_manager_uses_injected_resolver_not_registry() {
         |_p: &_| {
             Some(LspServerSpec {
                 command: vec!["definitely-not-a-real-lsp-binary".to_string()],
+                pull_diagnostics: false,
             })
         },
     );
@@ -147,15 +148,24 @@ fn registry_and_resolver_agree_for_known_languages() {
         |p: &_| {
             lsp_spec_for_path(&p.to_string_lossy()).map(|spec| LspServerSpec {
                 command: spec.command.iter().map(|s| s.to_string()).collect(),
+                pull_diagnostics: spec.pull_diagnostics,
             })
         },
     );
-    // We don't require rust-analyzer to be installed here; instead confirm the
-    // resolver's routing decision mirrors the registry for a Java file (registry
-    // says None) and resolves *something* only for registry-backed languages.
+    // We don't require jdtls to be installed here; the point is that the
+    // resolver's routing decision mirrors the registry — a Java file routes to
+    // the registry's server (jdtls since E-lsp.md), while an unregistered path
+    // routes to nothing at all.
+    let java = mgr
+        .client_for(&root.join("app/src/main/java/com/x/web/Handler.java"))
+        .expect("java resolves through the registry");
+    assert_eq!(lsp_spec_for_path("a.java").unwrap().command[0], "jdtls");
+    // Spawn/handshake state is irrelevant to routing: an absent binary
+    // degrades in `health()`, it never changes the decision.
+    let _ = java.health();
     assert!(
-        mgr.client_for(&root.join("app/src/main/java/com/x/web/Handler.java"))
-            .is_none()
+        mgr.client_for(&root.join("docs/notes.md")).is_none(),
+        "unregistered paths must not route to any server"
     );
     let client = mgr.client_for(&root.join("src/greet.rs"));
     if let Some(client) = client {

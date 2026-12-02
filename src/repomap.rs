@@ -598,25 +598,28 @@ mod tests {
 
     #[test]
     fn build_repo_map_extracts_known_symbols() {
-        // Scope to a stable subdirectory: a full-repo map can exceed the output
-        // budget (MAX_OUTPUT_CHARS) as the codebase grows, and symbol extraction
-        // shouldn't be asserted against truncation order. Self-referential: the
-        // crate maps its own src/.
-        let map = build_repo_map(&crate_root(), Some("src")).unwrap();
+        // Negative assertion on the whole src/ map: exclusions survive any
+        // truncation.
+        let full = build_repo_map(&crate_root(), Some("src")).unwrap();
+        assert!(
+            !full.contains("target/"),
+            "must not map build output:\n{full}"
+        );
+
+        // Positive assertions ride a single-file scope, self-referentially on
+        // the crate's own source. A whole-subdirectory map is subject to the
+        // MAX_OUTPUT_CHARS truncation budget, which silently drops the
+        // alphabetically later files as the crate grows — asserting on that is
+        // asserting truncation order, not extraction. `fn search` lives in
+        // `ripgrep.rs` and is asserted against its own scope for the same
+        // reason.
+        let map = build_repo_map(&crate_root(), Some("src/repomap.rs")).unwrap();
         assert!(map.contains("repomap.rs"), "should list repomap.rs:\n{map}");
         assert!(
             map.contains("fn build_repo_map"),
             "should extract fn signature:\n{map}"
         );
-        assert!(
-            !map.contains("target/"),
-            "must not map build output:\n{map}"
-        );
 
-        // `fn search` lives in `ripgrep.rs`, the last file alphabetically — it
-        // is the first thing `MAX_OUTPUT_CHARS` cuts off as `src/` grows. Assert
-        // it against its own scope so the test measures extraction, not the
-        // truncation order of a whole-tree map.
         let map = build_repo_map(&crate_root(), Some("src/ripgrep.rs")).unwrap();
         assert!(
             map.contains("fn search"),
@@ -626,11 +629,27 @@ mod tests {
 
     #[test]
     fn build_repo_map_scopes_to_subdir() {
-        let map = build_repo_map(&crate_root(), Some("src")).unwrap();
+        // A fixture, not the crate's own src/: scoping is the behavior under
+        // test, and the self-map's truncation order (MAX_OUTPUT_CHARS cuts the
+        // alphabetically later files first as the crate grows) is not.
+        let root = std::env::temp_dir().join("code_intel_repomap_scope_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("core")).unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("core/engine.rs"), "fn tick() {}\n").unwrap();
+        std::fs::write(root.join("app/view.rs"), "fn render() {}\n").unwrap();
+
+        let map = build_repo_map(&root, Some("core")).unwrap();
         assert!(
-            map.contains("ripgrep.rs"),
-            "subdir map should list ripgrep.rs:\n{map}"
+            map.contains("engine.rs"),
+            "scoped map must list core/engine.rs:\n{map}"
         );
+        assert!(
+            !map.contains("view.rs"),
+            "scoped map must not list app/view.rs:\n{map}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

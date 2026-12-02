@@ -1,7 +1,7 @@
 //! Diagnostics formatting: LSP diagnostics cache → `verify`-style summary.
 //!
 //! Complements the verify gate that runs build commands: reads each language's LSP server
-//! `publishDiagnostics` cache and reports errors as you write. Emits a
+//! diagnostics cache (push and pull feeds alike) and reports errors as you write. Emits a
 //! `file:line:col  code  message` summary so the agent never needs to read raw compiler
 //! output. Only pure formatting and file collection live here; server processes and the
 //! cache are in [`crate::lsp`].
@@ -116,7 +116,7 @@ pub fn format_diagnostics(entries: &[(PathBuf, Vec<DiagnosticEntry>)], root: &Pa
     }
 
     if errors == 0 && warnings == 0 {
-        return "✓ no diagnostics — rust-analyzer reports no errors or warnings".to_string();
+        return "✓ no diagnostics — the language servers report no errors or warnings".to_string();
     }
 
     let mut out = String::new();
