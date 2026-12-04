@@ -216,8 +216,13 @@ fn run(fixture: &Fixture) {
         "collection follows the path"
     );
     let summary = format_diagnostics(&client.snapshot(), &root);
+    // The separator is normalized before the comparison: the summary
+    // reports the path with the platform's own separator, and the
+    // fixture's spelling is the Unix one. The line number is the fact
+    // under test.
+    let summary_normalized = summary.replace('\\', "/");
     assert!(
-        summary.contains(&format!("{}:{}:", fixture.broken, fixture.line)),
+        summary_normalized.contains(&format!("{}:{}:", fixture.broken, fixture.line)),
         "summary must report {broken}:{line}: {summary}",
         broken = fixture.broken,
         line = fixture.line,
