@@ -184,10 +184,15 @@ fn run(fixture: &Fixture) {
             panic!("{} failed to start: {e}", fixture.server);
         }
         let snapshot = client.snapshot();
-        if snapshot
-            .iter()
-            .any(|(p, diags)| *p == broken_path && diags.iter().any(|d| d.line == fixture.line))
-        {
+        if snapshot.iter().any(|(p, diags)| {
+            // The file NAME, not the full path: the server reports the path
+            // in its own spelling (Windows resolves the temp directory to
+            // its canonical form, and the canonical form is not the one
+            // TempDir handed out). The fixture holds one file per server,
+            // so the name identifies it — and the line number is the fact
+            // under test anyway.
+            p.file_name() == broken_path.file_name() && diags.iter().any(|d| d.line == fixture.line)
+        }) {
             break;
         }
         if Instant::now() >= deadline {
