@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-04
+
+### Added
+- **The 8-language diagnostics matrix.** `LspServerSpec` gains
+  `pull_diagnostics`: a server that speaks the pull protocol (the LSP
+  `textDocument/diagnostic` request) is told so, and the client asks
+  instead of waiting for the server to push. The default is `false`, so a
+  server that never names it behaves exactly as before.
+
+  The matrix's fixtures are the contract: the live fixture pins each
+  language's own request and response shape, and the registry contract
+  test pins what the registry promises about each server. A probe that
+  builds a diagnostic request and the did-close notification are part of
+  the public surface, so a caller can drive the protocol directly.
+
+### Changed
+- **The language layer carries each language's own quirks.** The per-language
+  knowledge that used to live in the LSP module moved into `lang`, and the
+  repository map takes the language's view rather than guessing.
+
 ## [0.1.4] - 2026-11-27
 
 ### Fixed
