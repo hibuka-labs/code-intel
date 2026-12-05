@@ -370,6 +370,12 @@ struct LspState {
     error: Option<String>,
 }
 
+/// A `publishDiagnostics` observer: `(path, finding_count)`, fired only on
+/// non-empty pushes (an empty push clears the cache and is not news). The
+/// product mounts its tool and queues its notice from here — code-intel only
+/// says what arrived.
+pub type PublishHook = Arc<dyn Fn(&Path, usize) + Send + Sync>;
+
 /// Handle to an LSP server client. Cloning it shares the same process and cache.
 pub struct LspClient {
     server_name: String,
@@ -379,9 +385,18 @@ pub struct LspClient {
     child: Arc<Mutex<Option<Child>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     driver: Mutex<Option<JoinHandle<()>>>,
+    /// Late-binding observer (tool-adjustment-design §3.7 推送层): set after
+    /// `start`, read by the driver thread at publish time.
+    on_publish: Arc<Mutex<Option<PublishHook>>>,
 }
 
 impl LspClient {
+    /// Attach the publish observer (tool-adjustment-design §3.7 推送层). The
+    /// hook fires on the driver thread — keep it cheap (mount + queue a line).
+    pub fn set_publish_hook(&self, hook: PublishHook) {
+        *self.on_publish.lock().unwrap() = Some(hook);
+    }
+
     /// Start one LSP server and complete the handshake in the background.
     ///
     /// `command` is the argv (first element is the binary name, the rest are args);
@@ -402,6 +417,7 @@ impl LspClient {
         let diagnostics = Arc::new(Mutex::new(HashMap::new()));
         let state = Arc::new(Mutex::new(LspState::default()));
         let child = Arc::new(Mutex::new(None::<Child>));
+        let on_publish: Arc<Mutex<Option<PublishHook>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<LspCommand>();
 
         let client = Arc::new(LspClient {
@@ -412,6 +428,7 @@ impl LspClient {
             child: child.clone(),
             reader: Mutex::new(None),
             driver: Mutex::new(None),
+            on_publish: on_publish.clone(),
         });
 
         // Run the server inside the workspace it serves. One reason is jdtls:
@@ -472,6 +489,7 @@ impl LspClient {
         // Driver thread: handshake + handling server messages + consuming sync commands.
         let workspace = workspace_root.to_path_buf();
         let diag = diagnostics.clone();
+        let hook_slot = on_publish;
         let st = state.clone();
         let name = server_name.to_string();
         let driver = std::thread::spawn(move || {
@@ -586,7 +604,9 @@ impl LspClient {
                 // Handle one server message (block up to 100ms so sync commands can
                 // interleave).
                 match msg_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(msg) => handle_server_message(&msg, &diag, &mut pull_ids, &mut stdin),
+                    Ok(msg) => {
+                        handle_server_message(&msg, &diag, &hook_slot, &mut pull_ids, &mut stdin)
+                    }
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return, // rust-analyzer exited.
                 }
@@ -664,6 +684,7 @@ impl Drop for LspClient {
 fn handle_server_message(
     msg: &Value,
     diagnostics: &Arc<Mutex<HashMap<PathBuf, Vec<DiagnosticEntry>>>>,
+    on_publish: &Mutex<Option<PublishHook>>,
     pull_ids: &mut HashMap<u64, PathBuf>,
     stdin: &mut ChildStdin,
 ) {
@@ -683,7 +704,16 @@ fn handle_server_message(
         if let Some(params) = msg.get("params")
             && let Some((path, entries)) = parse_publish_diagnostics(params)
         {
-            diagnostics.lock().unwrap().insert(path, entries);
+            let count = entries.len();
+            diagnostics.lock().unwrap().insert(path.clone(), entries);
+            // The async push leg (tool-adjustment-design §3.7): a non-empty
+            // publish is news — the product mounts its tool and queues its
+            // notice. An empty publish just clears the cache, no hook.
+            if count > 0
+                && let Some(hook) = on_publish.lock().unwrap().as_ref()
+            {
+                hook(&path, count);
+            }
         }
     } else if let Some(id) = msg.get("id") {
         // Server→client requests (workspace/configuration, client/registerCapability, etc.).
@@ -721,6 +751,9 @@ pub struct LspManager {
     /// key = server binary name (first element): one server process shared by several
     /// languages.
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
+    /// Publish observer, forwarded to every client (existing and late-born) —
+    /// the product's push leg hangs here (tool-adjustment-design §3.7).
+    on_publish: Arc<Mutex<Option<PublishHook>>>,
 }
 
 impl LspManager {
@@ -736,6 +769,15 @@ impl LspManager {
             client_info,
             resolve: Box::new(resolve),
             clients: Mutex::new(HashMap::new()),
+            on_publish: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attach the publish observer to every client, now and later.
+    pub fn set_publish_hook(&self, hook: PublishHook) {
+        *self.on_publish.lock().unwrap() = Some(hook.clone());
+        for client in self.clients.lock().unwrap().values() {
+            client.set_publish_hook(hook.clone());
         }
     }
 
@@ -747,14 +789,16 @@ impl LspManager {
         let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
         let pull = spec.pull_diagnostics;
         let mut clients = self.clients.lock().unwrap();
-        Some(
-            clients
-                .entry(key)
-                .or_insert_with(|| {
-                    LspClient::start(&self.workspace_root, &argv, pull, self.client_info.clone())
-                })
-                .clone(),
-        )
+        let client = clients
+            .entry(key)
+            .or_insert_with(|| {
+                LspClient::start(&self.workspace_root, &argv, pull, self.client_info.clone())
+            })
+            .clone();
+        if let Some(hook) = self.on_publish.lock().unwrap().as_ref() {
+            client.set_publish_hook(hook.clone());
+        }
+        Some(client)
     }
 }
 
