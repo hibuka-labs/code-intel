@@ -307,3 +307,53 @@ fn path_from_uri_rejects_non_file() {
     let uri = Url::parse("untitled:Untitled-1").unwrap();
     assert!(path_from_uri(&uri).is_none());
 }
+
+// ── PublishTracker: the tool layer's false-clean guard ──────────────────
+
+/// protects: the staleness signal — a doc synced with new content stays
+/// awaiting until the server answers it (any publishDiagnostics, empty or
+/// not; a pull answer counts). fails_when: the diagnostics tool reads a
+/// cold cache as "no problems" (the false-clean bug). why_new=the guard is
+/// new. seam=sync -> tracker -> tool's converge poll.
+#[test]
+fn a_changed_doc_stays_awaiting_until_the_server_answers() {
+    let t = PublishTracker::default();
+    t.observe_sync(Path::new("/w/a.rs"), "fn main() {}");
+    assert_eq!(t.unpublished(), vec![PathBuf::from("/w/a.rs")]);
+    t.mark_answered(Path::new("/w/a.rs"));
+    assert!(t.unpublished().is_empty(), "the answer clears the mark");
+}
+
+/// protects: the negative probe, both teeth — an unchanged re-sync marks
+/// nothing (the cache stands, no phantom staleness), a changed re-sync
+/// marks again. fails_when: every re-sync cries stale, or a real change is
+/// missed.
+#[test]
+fn an_unchanged_resync_marks_nothing_and_a_changed_one_marks_again() {
+    let t = PublishTracker::default();
+    t.observe_sync(Path::new("/w/a.rs"), "x");
+    t.mark_answered(Path::new("/w/a.rs"));
+    t.observe_sync(Path::new("/w/a.rs"), "x");
+    assert!(
+        t.unpublished().is_empty(),
+        "same content — the cache stands"
+    );
+    t.observe_sync(Path::new("/w/a.rs"), "y");
+    assert_eq!(t.unpublished().len(), 1, "changed content — awaiting again");
+}
+
+/// protects: answering an unobserved doc is a no-op, and the listing is
+/// sorted (the tool prints a stable note). fails_when: ghost clears erase
+/// real marks or the order churns.
+#[test]
+fn answering_an_unknown_doc_is_a_noop_and_the_listing_is_sorted() {
+    let t = PublishTracker::default();
+    t.mark_answered(Path::new("/w/ghost.rs"));
+    assert!(t.unpublished().is_empty());
+    t.observe_sync(Path::new("/w/b.rs"), "x");
+    t.observe_sync(Path::new("/w/a.rs"), "x");
+    assert_eq!(
+        t.unpublished(),
+        vec![PathBuf::from("/w/a.rs"), PathBuf::from("/w/b.rs")]
+    );
+}

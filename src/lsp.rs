@@ -388,6 +388,9 @@ pub struct LspClient {
     /// Late-binding observer (tool-adjustment-design §3.7 推送层): set after
     /// `start`, read by the driver thread at publish time.
     on_publish: Arc<Mutex<Option<PublishHook>>>,
+    /// Staleness bookkeeping for the tool layer's false-clean guard: synced
+    /// docs await their first server answer (see [`PublishTracker`]).
+    tracker: Arc<PublishTracker>,
 }
 
 impl LspClient {
@@ -418,6 +421,7 @@ impl LspClient {
         let state = Arc::new(Mutex::new(LspState::default()));
         let child = Arc::new(Mutex::new(None::<Child>));
         let on_publish: Arc<Mutex<Option<PublishHook>>> = Arc::new(Mutex::new(None));
+        let tracker = Arc::new(PublishTracker::default());
         let (tx, rx) = mpsc::channel::<LspCommand>();
 
         let client = Arc::new(LspClient {
@@ -429,6 +433,7 @@ impl LspClient {
             reader: Mutex::new(None),
             driver: Mutex::new(None),
             on_publish: on_publish.clone(),
+            tracker: tracker.clone(),
         });
 
         // Run the server inside the workspace it serves. One reason is jdtls:
@@ -490,6 +495,7 @@ impl LspClient {
         let workspace = workspace_root.to_path_buf();
         let diag = diagnostics.clone();
         let hook_slot = on_publish;
+        let tracker_slot = tracker;
         let st = state.clone();
         let name = server_name.to_string();
         let driver = std::thread::spawn(move || {
@@ -604,9 +610,14 @@ impl LspClient {
                 // Handle one server message (block up to 100ms so sync commands can
                 // interleave).
                 match msg_rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(msg) => {
-                        handle_server_message(&msg, &diag, &hook_slot, &mut pull_ids, &mut stdin)
-                    }
+                    Ok(msg) => handle_server_message(
+                        &msg,
+                        &diag,
+                        &hook_slot,
+                        &tracker_slot,
+                        &mut pull_ids,
+                        &mut stdin,
+                    ),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return, // rust-analyzer exited.
                 }
@@ -639,11 +650,21 @@ impl LspClient {
 
     /// Request diagnostics for one file (fire-and-forget, consumed by the driver thread).
     pub fn sync(&self, path: &Path, content: &str, language_id: &str) {
+        // The staleness mark lands here, at the call site, so the tool's
+        // converge poll can never see "nothing awaiting" for a sync the
+        // driver has not processed yet.
+        self.tracker.observe_sync(path, content);
         let _ = self.tx.send(LspCommand::Sync {
             path: path.to_path_buf(),
             content: content.to_string(),
             language_id: language_id.to_string(),
         });
+    }
+
+    /// Documents synced with new content that no server answer has cleared
+    /// yet — the tool layer's false-clean signal (see [`PublishTracker`]).
+    pub fn awaiting_publish(&self) -> Vec<PathBuf> {
+        self.tracker.unpublished()
     }
 
     /// Snapshot the current diagnostics cache (cloned, sorted by path).
@@ -685,6 +706,7 @@ fn handle_server_message(
     msg: &Value,
     diagnostics: &Arc<Mutex<HashMap<PathBuf, Vec<DiagnosticEntry>>>>,
     on_publish: &Mutex<Option<PublishHook>>,
+    tracker: &PublishTracker,
     pull_ids: &mut HashMap<u64, PathBuf>,
     stdin: &mut ChildStdin,
 ) {
@@ -695,7 +717,8 @@ fn handle_server_message(
             && let Some(entries) = pull_response_entries(msg)
             && let Some(path) = pull_ids.remove(&id)
         {
-            diagnostics.lock().unwrap().insert(path, entries);
+            diagnostics.lock().unwrap().insert(path.clone(), entries);
+            tracker.mark_answered(&path);
         }
         return;
     };
@@ -706,6 +729,10 @@ fn handle_server_message(
         {
             let count = entries.len();
             diagnostics.lock().unwrap().insert(path.clone(), entries);
+            // Any publish is an answer for the staleness tracker — an empty
+            // one included (it clears the cache, which is news to nobody but
+            // the false-clean guard).
+            tracker.mark_answered(&path);
             // The async push leg (tool-adjustment-design §3.7): a non-empty
             // publish is news — the product mounts its tool and queues its
             // notice. An empty publish just clears the cache, no hook.
@@ -799,6 +826,67 @@ impl LspManager {
             client.set_publish_hook(hook.clone());
         }
         Some(client)
+    }
+}
+
+/// Per-document staleness bookkeeping for the tool layer's false-clean
+/// guard: a document synced with *new* content is `awaiting` a server
+/// answer until one arrives — and until then, a "no problems" read of the
+/// cache is a lie waiting to happen (the server may simply not have
+/// published yet). The tool polls [`LspClient::awaiting_publish`] and labels
+/// its report instead of trusting a cold cache.
+///
+/// Marks: [`observe_sync`] at the call site (first-seen or changed content
+/// only — an unchanged re-sync means the cache still stands), clears on any
+/// server answer ([`mark_answered`]): a `publishDiagnostics` (empty or not
+/// — an empty push is also an answer) or a pull response.
+#[derive(Default)]
+pub struct PublishTracker {
+    inner: Mutex<PublishTrackerState>,
+}
+
+#[derive(Default)]
+struct PublishTrackerState {
+    /// Content hash of the last observed sync per document — the driver's
+    /// `open_docs` comparison, duplicated at the call site so the mark
+    /// lands before the command reaches the driver.
+    seen: HashMap<PathBuf, u64>,
+    awaiting: std::collections::BTreeSet<PathBuf>,
+}
+
+impl PublishTracker {
+    /// Record one sync: first-seen or changed content marks the document
+    /// awaiting; an unchanged re-sync marks nothing.
+    pub fn observe_sync(&self, path: &Path, content: &str) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        content.hash(&mut hasher);
+        let hash = hasher.finish();
+        let mut st = self.inner.lock().unwrap();
+        match st.seen.insert(path.to_path_buf(), hash) {
+            Some(prev) if prev == hash => {} // unchanged — the cache stands.
+            _ => {
+                st.awaiting.insert(path.to_path_buf());
+            }
+        }
+    }
+
+    /// The server answered for this document — the cache is current again.
+    /// A path that was never observed is a no-op.
+    pub fn mark_answered(&self, path: &Path) {
+        self.inner.lock().unwrap().awaiting.remove(path);
+    }
+
+    /// Documents whose sync is still unanswered, sorted (stable output for
+    /// the tool's report).
+    pub fn unpublished(&self) -> Vec<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap()
+            .awaiting
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 
