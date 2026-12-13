@@ -521,7 +521,12 @@ pub fn build_dir_tree(root: &Path, scope: Option<&str>) -> Result<String, String
                 .first()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| ".".to_string());
-            let pkg = comps[1..comps.len().saturating_sub(1)]
+            // Package = directory components between the module and the
+            // filename. A root-level file has none; `get` keeps that `1..0`
+            // range from panicking the whole map.
+            let pkg = comps
+                .get(1..comps.len().saturating_sub(1))
+                .unwrap_or(&[])
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
@@ -760,6 +765,28 @@ mod tests {
             !tree.contains("com/x"),
             "common package prefix should be stripped:\n{tree}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_dir_tree_survives_root_level_source_files() {
+        // A workspace-root file has no directory components: its package slice
+        // is empty, never `1..0` (which panics the whole map). Live incident: a
+        // bare `repo_map` on a Vite project died on its vite.config.ts.
+        let root = std::env::temp_dir().join("code_intel_dirtree_root_file_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/services")).unwrap();
+        std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();
+        std::fs::write(
+            root.join("src/services/request.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+
+        let tree = build_dir_tree(&root, None).unwrap();
+        assert!(tree.contains("src/  (1 file)"), "{tree}");
+        assert!(tree.contains("vite.config.ts"), "{tree}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
