@@ -18,7 +18,7 @@ use std::path::Path;
 use serde_json::Value;
 
 /// Optional LSP diagnostics server for a language. `None` means no LSP support —
-/// the `diagnostics` tool degrades gracefully.
+/// the `Diagnostics` tool degrades gracefully.
 #[derive(Debug, Clone)]
 pub struct LspSpec {
     /// Server argv (binary + args), e.g. `["rust-analyzer"]`,
@@ -52,7 +52,7 @@ pub struct LanguageSpec {
     /// A project whose build differs from this default outranks it — see
     /// [`resolve_verify_command`].
     pub verify_command: Option<&'static str>,
-    /// LSP diagnostics server, if any (used by the `diagnostics` tool).
+    /// LSP diagnostics server, if any (used by the `Diagnostics` tool).
     pub lsp: Option<LspSpec>,
 }
 

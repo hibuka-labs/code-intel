@@ -8,7 +8,7 @@
 //!   does diagnostics: JSON-RPC framing, handshake, per-language process
 //!   routing, and a `publishDiagnostics` cache. Server routing and client
 //!   identity are injected at construction, not hardwired.
-//! - [`diagnostics`] *(feature `lsp`)* — formatting the diagnostics cache into
+//! - [`Diagnostics`] *(feature `lsp`)* — formatting the diagnostics cache into
 //!   terse `file:line:col  code  message` summaries, plus workspace file
 //!   collection.
 //! - [`repomap`] *(feature `repomap`)* — tree-sitter symbol extraction: a terse

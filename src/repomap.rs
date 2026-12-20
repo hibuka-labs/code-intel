@@ -773,7 +773,7 @@ mod tests {
     fn build_dir_tree_survives_root_level_source_files() {
         // A workspace-root file has no directory components: its package slice
         // is empty, never `1..0` (which panics the whole map). Live incident: a
-        // bare `repo_map` on a Vite project died on its vite.config.ts.
+        // bare `RepoMap` on a Vite project died on its vite.config.ts.
         let root = std::env::temp_dir().join("code_intel_dirtree_root_file_test");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src/services")).unwrap();
