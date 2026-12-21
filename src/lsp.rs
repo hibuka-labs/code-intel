@@ -370,11 +370,12 @@ struct LspState {
     error: Option<String>,
 }
 
-/// A `publishDiagnostics` observer: `(path, finding_count)`, fired only on
-/// non-empty pushes (an empty push clears the cache and is not news). The
-/// product mounts its tool and queues its notice from here — code-intel only
-/// says what arrived.
-pub type PublishHook = Arc<dyn Fn(&Path, usize) + Send + Sync>;
+/// A diagnostics observer: `(path, entries)`, fired on every server answer
+/// (a `publishDiagnostics` push or a pull response, empty included). The
+/// empty answer is news: it clears the cache and lets a consumer retract a
+/// stale pending notice. code-intel only says what arrived; the product
+/// decides what deserves the model's attention.
+pub type PublishHook = Arc<dyn Fn(&Path, &[DiagnosticEntry]) + Send + Sync>;
 
 /// Handle to an LSP server client. Cloning it shares the same process and cache.
 pub struct LspClient {
@@ -717,8 +718,7 @@ fn handle_server_message(
             && let Some(entries) = pull_response_entries(msg)
             && let Some(path) = pull_ids.remove(&id)
         {
-            diagnostics.lock().unwrap().insert(path.clone(), entries);
-            tracker.mark_answered(&path);
+            store_diagnostics(diagnostics, on_publish, tracker, path, entries);
         }
         return;
     };
@@ -727,20 +727,7 @@ fn handle_server_message(
         if let Some(params) = msg.get("params")
             && let Some((path, entries)) = parse_publish_diagnostics(params)
         {
-            let count = entries.len();
-            diagnostics.lock().unwrap().insert(path.clone(), entries);
-            // Any publish is an answer for the staleness tracker — an empty
-            // one included (it clears the cache, which is news to nobody but
-            // the false-clean guard).
-            tracker.mark_answered(&path);
-            // The async push leg (tool-adjustment-design §3.7): a non-empty
-            // publish is news — the product mounts its tool and queues its
-            // notice. An empty publish just clears the cache, no hook.
-            if count > 0
-                && let Some(hook) = on_publish.lock().unwrap().as_ref()
-            {
-                hook(&path, count);
-            }
+            store_diagnostics(diagnostics, on_publish, tracker, path, entries);
         }
     } else if let Some(id) = msg.get("id") {
         // Server→client requests (workspace/configuration, client/registerCapability, etc.).
@@ -753,6 +740,23 @@ fn handle_server_message(
         let _ = stdin_write(stdin, &resp);
     }
     // Remaining pure notifications (window/logMessage, $/progress, etc.) are ignored.
+}
+
+/// Record one server answer (push or pull) and tell the observer — empty
+/// answers included, so a consumer can retract a stale notice.
+fn store_diagnostics(
+    diagnostics: &Arc<Mutex<HashMap<PathBuf, Vec<DiagnosticEntry>>>>,
+    on_publish: &Mutex<Option<PublishHook>>,
+    tracker: &PublishTracker,
+    path: PathBuf,
+    entries: Vec<DiagnosticEntry>,
+) {
+    let snapshot = entries.clone();
+    diagnostics.lock().unwrap().insert(path.clone(), entries);
+    tracker.mark_answered(&path);
+    if let Some(hook) = on_publish.lock().unwrap().as_ref() {
+        hook(&path, &snapshot);
+    }
 }
 
 /// Write one message to the server's stdin (written exclusively by the driver thread).

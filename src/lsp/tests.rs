@@ -357,3 +357,59 @@ fn answering_an_unknown_doc_is_a_noop_and_the_listing_is_sorted() {
         vec![PathBuf::from("/w/a.rs"), PathBuf::from("/w/b.rs")]
     );
 }
+
+/// protects: every server answer reaches the observer with its entries —
+/// non-empty pushes, pull responses, and empty answers alike (the empty one
+/// lets a product retract a stale notice). fails_when: the hook only sees a
+/// count, only sees non-empty pushes, or runs before the cache/tracker
+/// updated.
+#[test]
+fn store_diagnostics_notifies_the_hook_with_entries_and_empty_answers() {
+    type Seen = Vec<(PathBuf, Vec<DiagnosticEntry>)>;
+    let diagnostics: Arc<Mutex<HashMap<PathBuf, Vec<DiagnosticEntry>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_hook = Arc::clone(&seen);
+    let hook: PublishHook = Arc::new(move |path, entries| {
+        seen_by_hook
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), entries.to_vec()));
+    });
+    let slot = Mutex::new(Some(hook));
+    let tracker = PublishTracker::default();
+    let path = PathBuf::from("/w/a.rs");
+    tracker.observe_sync(&path, "fn main() {}");
+    let entry = DiagnosticEntry {
+        severity: Severity::Error,
+        line: 1,
+        column: 1,
+        message: "bad".into(),
+        code: Some("E1".into()),
+    };
+
+    store_diagnostics(
+        &diagnostics,
+        &slot,
+        &tracker,
+        path.clone(),
+        vec![entry.clone()],
+    );
+    assert!(tracker.unpublished().is_empty(), "the answer clears stale");
+    assert_eq!(
+        diagnostics.lock().unwrap().get(&path),
+        Some(&vec![entry.clone()])
+    );
+
+    // An empty answer updates both the cache and the observer (retraction).
+    store_diagnostics(&diagnostics, &slot, &tracker, path.clone(), vec![]);
+    assert_eq!(
+        diagnostics.lock().unwrap().get(&path),
+        Some(&vec![]),
+        "the cache is cleared"
+    );
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![(path.clone(), vec![entry]), (path, vec![])],
+    );
+}
