@@ -62,6 +62,8 @@ pub mod walk;
 
 #[cfg(feature = "lsp")]
 pub mod diagnostics;
+#[cfg(feature = "repomap")]
+pub mod highlight;
 #[cfg(feature = "lsp")]
 pub mod lsp;
 #[cfg(feature = "repomap")]
