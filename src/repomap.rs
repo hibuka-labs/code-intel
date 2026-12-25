@@ -5,12 +5,13 @@
 //! line numbers. Two extractors:
 //!
 //! - **Rust** keeps a hand-written `item_signature` for precision (full `fn
-//!   name(params) -> ret` / `impl X for Y` signatures).
-//! - **Every other registered language** (Java, TypeScript/JS/JSX, C, C++) runs
-//!   the generic extractor: a `name → declarator → type` field chain, node-kind
-//!   substring classification, and a bounded one-level descent into class-like
-//!   bodies (methods/fields). Rough by design — exact details are left to
-//!   reading the file.
+//!   name(params) -> ret` / `impl X for Y` signatures), descending one level
+//!   into `impl`/`trait`/`mod` bodies so methods show up under their header.
+//! - **Every other registered language** (Java, TypeScript/JS, C, C++, Python,
+//!   Go, Ruby, PHP) runs the generic extractor: a `name → declarator → type`
+//!   field chain, node-kind substring classification, and a bounded one-level
+//!   descent into class-like bodies (methods/fields). Rough by design — exact
+//!   details are left to reading the file.
 //!
 //! The companion [`build_dir_tree`] is the whole-workspace tier: a module →
 //! package skeleton (with Maven layout awareness) for when the per-file symbol
@@ -24,6 +25,9 @@ use crate::walk::{is_excluded, relative_path, validate_workspace_path};
 const MAX_FILES: usize = 200;
 const MAX_SYMBOLS_PER_FILE: usize = 100;
 const MAX_OUTPUT_CHARS: usize = 6000;
+/// Files above this size are skipped with a note (vendored/minified blobs are
+/// parse cost without outline value).
+const MAX_FILE_BYTES: usize = 512 * 1024;
 /// Budget for the whole-workspace directory skeleton (larger than the per-file
 /// symbol budget: a package tree is ~30 chars/line vs ~40 chars/symbol, and it
 /// must list *every* module header without the alphabetical-slice bias that
@@ -74,6 +78,9 @@ fn grammar_for(path: &str) -> Option<tree_sitter::Language> {
         "c" | "h" => tree_sitter_c::LANGUAGE.into(),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => tree_sitter_cpp::LANGUAGE.into(),
         "py" => tree_sitter_python::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
+        "rb" => tree_sitter_ruby::LANGUAGE.into(),
+        "php" => tree_sitter_php::LANGUAGE_PHP.into(),
         _ => return None,
     })
 }
@@ -83,14 +90,10 @@ fn node_text<'a>(node: tree_sitter::Node, source: &'a [u8]) -> &'a str {
     node.utf8_text(source).unwrap_or("")
 }
 
-/// Truncate a string to `max` chars, appending `...` if it overflowed.
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() > max {
-        let t: String = s.chars().take(max).collect();
-        format!("{t}...")
-    } else {
-        s.to_string()
-    }
+/// Collapse a signature to one line (multi-line parameter lists would blow up
+/// the one-symbol-per-line outline).
+fn fold_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<&str>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -118,9 +121,13 @@ fn item_signature(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
                 .child_by_field_name("return_type")
                 .map(|c| node_text(c, source))
                 .unwrap_or("");
-            format!("fn {}{} {}", item_name(node, source), params, ret)
-                .trim()
-                .to_string()
+            // The `->` is not part of the return_type field — spell it out.
+            let sig = if ret.is_empty() {
+                format!("fn {}{}", item_name(node, source), params)
+            } else {
+                format!("fn {}{} -> {}", item_name(node, source), params, ret)
+            };
+            sig.trim().to_string()
         }
         "struct_item" => format!("struct {}", item_name(node, source)),
         "enum_item" => format!("enum {}", item_name(node, source)),
@@ -139,13 +146,9 @@ fn item_signature(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
         "type_item" => format!("type {}", item_name(node, source)),
         "const_item" => format!("const {}", item_name(node, source)),
         "static_item" => format!("static {}", item_name(node, source)),
-        "use_declaration" => {
-            let first = node_text(node, source).lines().next().unwrap_or("");
-            truncate(first.trim(), 60)
-        }
         _ => return None,
     };
-    Some(sig)
+    Some(fold_ws(&sig))
 }
 
 fn is_item_kind(kind: &str) -> bool {
@@ -161,17 +164,27 @@ fn is_item_kind(kind: &str) -> bool {
             | "type_item"
             | "const_item"
             | "static_item"
-            | "use_declaration"
     )
 }
 
-/// Extract top-level Rust symbols (no class-body descent — Rust is flat).
+/// Extract Rust symbols: top-level items plus one level of `impl`/`trait`/`mod`
+/// bodies, so methods and trait members show up under their header (Rust's
+/// members hide inside those blocks, unlike free items).
 fn extract_rust_symbols(root_node: tree_sitter::Node, source: &[u8], symbols: &mut Vec<String>) {
-    for i in 0..root_node.named_child_count() {
+    collect_rust_items(root_node, source, 0, symbols);
+}
+
+fn collect_rust_items(
+    node: tree_sitter::Node,
+    source: &[u8],
+    depth: u8,
+    symbols: &mut Vec<String>,
+) {
+    for i in 0..node.named_child_count() {
         if symbols.len() >= MAX_SYMBOLS_PER_FILE {
-            break;
+            return;
         }
-        let Some(child) = root_node.named_child(i) else {
+        let Some(child) = node.named_child(i) else {
             continue;
         };
         if !is_item_kind(child.kind()) {
@@ -180,6 +193,12 @@ fn extract_rust_symbols(root_node: tree_sitter::Node, source: &[u8], symbols: &m
         if let Some(sig) = item_signature(child, source) {
             let line = child.start_position().row + 1;
             symbols.push(format!("  {sig}  (L{line})"));
+        }
+        if depth < MAX_DEPTH
+            && matches!(child.kind(), "impl_item" | "trait_item" | "mod_item")
+            && let Some(body) = child.child_by_field_name("body")
+        {
+            collect_rust_items(body, source, depth + 1, symbols);
         }
     }
 }
@@ -228,9 +247,17 @@ fn kind_label(kind: &str) -> Option<&'static str> {
     {
         return None;
     }
-    // Order matters: `constructor` contains `struct`.
+    // Exact matches first: Go's `type_spec` is a declaration header, while
+    // C's `type_specifier` is every builtin type and must stay unlabeled.
+    if kind == "type_spec" {
+        return Some("type");
+    }
+    // Order matters: `constructor` contains `struct` and starts with `const`.
     if kind.contains("constructor") {
         return Some("constructor");
+    }
+    if kind.starts_with("const") {
+        return Some("const");
     }
     if kind.contains("interface") {
         return Some("interface");
@@ -283,7 +310,10 @@ fn is_class_body(kind: &str) -> bool {
     if kind.contains("constructor") {
         return false;
     }
-    kind.contains("class")
+    // Go's `type_spec` is the class header of `type Foo struct { … }` — its
+    // struct/interface body is transparent, so members land one level down.
+    kind == "type_spec"
+        || kind.contains("class")
         || kind.contains("struct")
         || kind.contains("interface")
         || kind.contains("namespace")
@@ -294,14 +324,25 @@ fn is_class_body(kind: &str) -> bool {
 
 /// Transparent nodes we descend through *without* consuming a depth level:
 /// - wrappers around a single declaration (TS `export_statement`, C++
-///   `template_declaration`);
+///   `template_declaration`, Go `type_declaration`, PHP `property_declaration`
+///   / `const_declaration`);
 /// - body-list nodes that merely group a class/interface/enum's members
-///   (`class_body`, C++ `field_declaration_list`, …). Members live one node
-///   deeper than the declaration, so treating the body list as transparent
-///   keeps "one level of class nesting" == one depth step.
+///   (`class_body`, C++ `field_declaration_list`, Ruby `body_statement`, Go
+///   `struct_type`/`interface_type`, …). Members live one node deeper than the
+///   declaration, so treating the body list as transparent keeps "one level of
+///   class nesting" == one depth step.
 fn is_transparent_wrapper(kind: &str) -> bool {
-    matches!(kind, "export_statement" | "template_declaration")
-        || kind.ends_with("_body")
+    matches!(
+        kind,
+        "export_statement"
+            | "template_declaration"
+            | "type_declaration"
+            | "struct_type"
+            | "interface_type"
+            | "body_statement"
+            | "property_declaration"
+            | "const_declaration"
+    ) || kind.ends_with("_body")
         || matches!(
             kind,
             "field_declaration_list" | "declaration_list" | "enumerator_list"
@@ -333,7 +374,7 @@ fn extract_generic_symbols(
         }
 
         if let Some(label) = kind_label(kind) {
-            let name = generic_name(child, source);
+            let name = fold_ws(&generic_name(child, source));
             if !name.is_empty() {
                 let line = child.start_position().row + 1;
                 symbols.push(format!("  {label} {name}  (L{line})"));
@@ -343,6 +384,41 @@ fn extract_generic_symbols(
             }
         }
     }
+}
+
+/// File extension (with dot), or `(none)`, for the skip ledger.
+fn extension_of(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_else(|| "(none)".to_string())
+}
+
+/// One honest line for files the map could not show: which extensions had no
+/// symbol grammar, and how many blew the size cap. `None` when nothing was
+/// skipped — so an empty map never silently reads as "no code here". Kept
+/// composable in isolation so the wording stays tested.
+fn skip_note(
+    skipped: &std::collections::BTreeMap<String, usize>,
+    oversize: usize,
+) -> Option<String> {
+    if skipped.is_empty() && oversize == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !skipped.is_empty() {
+        let list = skipped
+            .iter()
+            .map(|(ext, n)| format!("{ext} ({n})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("no symbol grammar for {list}"));
+    }
+    if oversize > 0 {
+        parts.push(format!("{oversize} file(s) over the size cap"));
+    }
+    Some(format!("skipped: {}", parts.join("; ")))
 }
 
 /// Build the repo map as a compact string (sync, testable without a tool layer).
@@ -360,19 +436,28 @@ pub fn build_repo_map(root: &Path, scope: Option<&str>) -> Result<String, String
     let mut parser = tree_sitter::Parser::new();
     let mut out = String::new();
     let mut file_count = 0usize;
+    // Honesty ledger: files the map could not show and why.
+    let mut skipped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut oversize = 0usize;
 
     for file in files.iter().take(MAX_FILES) {
         let Some(lang) = grammar_for(file) else {
+            *skipped.entry(extension_of(file)).or_default() += 1;
             continue;
         };
         if let Err(e) = parser.set_language(&lang) {
             tracing::warn!(file = %file, error = %e, "repo_map: unsupported grammar");
+            *skipped.entry(extension_of(file)).or_default() += 1;
             continue;
         }
         let source = match std::fs::read(root.join(file)) {
             Ok(s) => s,
             Err(_) => continue,
         };
+        if source.len() > MAX_FILE_BYTES {
+            oversize += 1;
+            continue;
+        }
         let tree = match parser.parse(&source, None) {
             Some(t) => t,
             None => continue,
@@ -383,6 +468,9 @@ pub fn build_repo_map(root: &Path, scope: Option<&str>) -> Result<String, String
             extract_rust_symbols(tree.root_node(), &source, &mut symbols);
         } else {
             extract_generic_symbols(tree.root_node(), &source, 0, &mut symbols);
+        }
+        if symbols.len() >= MAX_SYMBOLS_PER_FILE {
+            symbols.push("  … (per-file symbol cap reached)".to_string());
         }
 
         if !symbols.is_empty() {
@@ -401,19 +489,34 @@ pub fn build_repo_map(root: &Path, scope: Option<&str>) -> Result<String, String
             file_count += 1;
         }
 
-        if out.len() >= MAX_OUTPUT_CHARS {
+        // Char budget, same unit as the final cut below — a byte count would
+        // stop early on multi-byte identifiers and skip the truncation marker.
+        if out.chars().count() >= MAX_OUTPUT_CHARS {
             break;
         }
     }
 
+    let note = skip_note(&skipped, oversize);
     if out.is_empty() {
-        return Ok("(no symbols found)".to_string());
+        return Ok(match note {
+            Some(n) => format!("(no symbols found)\n({n})\n"),
+            None => "(no symbols found)".to_string(),
+        });
     }
 
-    let mut result = format!("Repository map ({file_count} files shown):\n\n{out}");
-    if result.len() > MAX_OUTPUT_CHARS {
-        result.truncate(MAX_OUTPUT_CHARS);
-        result.push_str("\n...(truncated)\n");
+    let total = files.len();
+    let result = format!("Repository map ({file_count} of {total} files shown):\n\n{out}");
+    let mut result = if result.chars().count() > MAX_OUTPUT_CHARS {
+        // Char-safe cut: a byte truncate can split a multi-byte character,
+        // and the map carries identifiers verbatim.
+        let mut cut: String = result.chars().take(MAX_OUTPUT_CHARS).collect();
+        cut.push_str("\n...(truncated)\n");
+        cut
+    } else {
+        result
+    };
+    if let Some(n) = note {
+        result.push_str(&format!("({n})\n"));
     }
     Ok(result)
 }
@@ -581,228 +684,5 @@ pub fn build_dir_tree(root: &Path, scope: Option<&str>) -> Result<String, String
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn crate_root() -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-    }
-
-    /// Create a temp dir holding `name: content` files, run the map, clean up.
-    fn map_of_temp_files(tag: &str, files: &[(&str, &str)]) -> String {
-        let root = std::env::temp_dir().join(format!("code_intel_repomap_{tag}_test"));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        for (name, content) in files {
-            std::fs::write(root.join(name), content).unwrap();
-        }
-        let map = build_repo_map(&root, None).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
-        map
-    }
-
-    #[test]
-    fn build_repo_map_extracts_known_symbols() {
-        // Negative assertion on the whole src/ map: exclusions survive any
-        // truncation.
-        let full = build_repo_map(&crate_root(), Some("src")).unwrap();
-        assert!(
-            !full.contains("target/"),
-            "must not map build output:\n{full}"
-        );
-
-        // Positive assertions ride a single-file scope, self-referentially on
-        // the crate's own source. A whole-subdirectory map is subject to the
-        // MAX_OUTPUT_CHARS truncation budget, which silently drops the
-        // alphabetically later files as the crate grows — asserting on that is
-        // asserting truncation order, not extraction. `fn search` lives in
-        // `ripgrep.rs` and is asserted against its own scope for the same
-        // reason.
-        let map = build_repo_map(&crate_root(), Some("src/repomap.rs")).unwrap();
-        assert!(map.contains("repomap.rs"), "should list repomap.rs:\n{map}");
-        assert!(
-            map.contains("fn build_repo_map"),
-            "should extract fn signature:\n{map}"
-        );
-
-        let map = build_repo_map(&crate_root(), Some("src/ripgrep.rs")).unwrap();
-        assert!(
-            map.contains("fn search"),
-            "should extract fn signature:\n{map}"
-        );
-    }
-
-    #[test]
-    fn build_repo_map_scopes_to_subdir() {
-        // A fixture, not the crate's own src/: scoping is the behavior under
-        // test, and the self-map's truncation order (MAX_OUTPUT_CHARS cuts the
-        // alphabetically later files first as the crate grows) is not.
-        let root = std::env::temp_dir().join("code_intel_repomap_scope_test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("core")).unwrap();
-        std::fs::create_dir_all(root.join("app")).unwrap();
-        std::fs::write(root.join("core/engine.rs"), "fn tick() {}\n").unwrap();
-        std::fs::write(root.join("app/view.rs"), "fn render() {}\n").unwrap();
-
-        let map = build_repo_map(&root, Some("core")).unwrap();
-        assert!(
-            map.contains("engine.rs"),
-            "scoped map must list core/engine.rs:\n{map}"
-        );
-        assert!(
-            !map.contains("view.rs"),
-            "scoped map must not list app/view.rs:\n{map}"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn build_repo_map_reports_line_counts_on_the_file_header() {
-        // The size rides with the outline, so "whole file or targeted reads" is
-        // decided from this call alone. A trailing newline is not a line.
-        let map = map_of_temp_files(
-            "sizes",
-            &[(
-                "Foo.java",
-                "class Foo {\n  int bar(int x) { return x; }\n}\n",
-            )],
-        );
-        assert!(
-            map.contains("Foo.java (3 lines)"),
-            "header must carry the size:\n{map}"
-        );
-    }
-
-    #[test]
-    fn build_repo_map_counts_text_lines_not_newlines() {
-        // 3 text lines, only 2 newline bytes: the count must be the lines.
-        let map = map_of_temp_files("sizes_no_nl", &[("Bar.java", "class Bar {\n  int x;\n}")]);
-        assert!(
-            map.contains("Bar.java (3 lines)"),
-            "no trailing newline must not cost a line:\n{map}"
-        );
-    }
-
-    #[test]
-    fn build_repo_map_extracts_java_symbols() {
-        let map = map_of_temp_files(
-            "java",
-            &[(
-                "Foo.java",
-                "class Foo {\n  int bar(int x) { return x; }\n  private String name;\n}\n",
-            )],
-        );
-        assert!(map.contains("Foo.java"), "{map}");
-        assert!(map.contains("class Foo"), "{map}");
-        assert!(map.contains("method bar"), "{map}");
-        assert!(map.contains("field name"), "{map}");
-    }
-
-    #[test]
-    fn build_repo_map_extracts_ts_symbols() {
-        let map = map_of_temp_files(
-            "ts",
-            &[(
-                "a.ts",
-                "export class Widget {\n  render(): void {}\n  private id: number;\n}\n",
-            )],
-        );
-        assert!(map.contains("a.ts"), "{map}");
-        assert!(map.contains("class Widget"), "{map}");
-        assert!(map.contains("method render"), "{map}");
-    }
-
-    #[test]
-    fn build_repo_map_extracts_cpp_symbols() {
-        let map = map_of_temp_files(
-            "cpp",
-            &[(
-                "b.cpp",
-                "class Shape {\npublic:\n  int area();\n};\nint global_fn(int x) { return x; }\n",
-            )],
-        );
-        assert!(map.contains("b.cpp"), "{map}");
-        assert!(map.contains("class Shape"), "{map}");
-        assert!(map.contains("fn global_fn"), "{map}");
-    }
-
-    #[test]
-    fn build_dir_tree_lists_modules_packages_and_strips_prefix() {
-        let root = std::env::temp_dir().join("code_intel_dirtree_test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("app/src/main/java/com/x/controller")).unwrap();
-        std::fs::create_dir_all(root.join("app/src/main/java/com/x/repo")).unwrap();
-        std::fs::create_dir_all(root.join("client/src/main/java/com/x/io")).unwrap();
-        std::fs::write(
-            root.join("app/src/main/java/com/x/controller/Foo.java"),
-            "class Foo {}",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("app/src/main/java/com/x/controller/Bar.java"),
-            "class Bar {}",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("app/src/main/java/com/x/repo/Baz.java"),
-            "class Baz {}",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("client/src/main/java/com/x/io/Qux.java"),
-            "class Qux {}",
-        )
-        .unwrap();
-
-        let tree = build_dir_tree(&root, None).unwrap();
-        assert!(tree.contains("app/  (3 files)"), "{tree}");
-        assert!(tree.contains("client/  (1 file)"), "{tree}");
-        assert!(tree.contains("controller/ (2)"), "{tree}");
-        assert!(tree.contains("repo/ (1)"), "{tree}");
-        assert!(tree.contains("io/ (1)"), "{tree}");
-        assert!(
-            !tree.contains("com/x"),
-            "common package prefix should be stripped:\n{tree}"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn build_dir_tree_survives_root_level_source_files() {
-        // A workspace-root file has no directory components: its package slice
-        // is empty, never `1..0` (which panics the whole map). Live incident: a
-        // bare `RepoMap` on a Vite project died on its vite.config.ts.
-        let root = std::env::temp_dir().join("code_intel_dirtree_root_file_test");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src/services")).unwrap();
-        std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();
-        std::fs::write(
-            root.join("src/services/request.ts"),
-            "export const x = 1;\n",
-        )
-        .unwrap();
-
-        let tree = build_dir_tree(&root, None).unwrap();
-        assert!(tree.contains("src/  (1 file)"), "{tree}");
-        assert!(tree.contains("vite.config.ts"), "{tree}");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn build_repo_map_extracts_python_symbols() {
-        let map = map_of_temp_files(
-            "python",
-            &[(
-                "test.py",
-                "class MyClass:\n    def __init__(self, name):\n        self.name = name\n    \n    def greet(self):\n        return f\"Hello, {self.name}!\"\n\ndef helper_function():\n    return 42\n\nCONSTANT = \"test\"\n",
-            )],
-        );
-        println!("Python repo_map output:\n{map}");
-        assert!(map.contains("test.py"), "{map}");
-        assert!(map.contains("class MyClass"), "{map}");
-        assert!(map.contains("fn helper_function"), "{map}");
-    }
-}
+#[path = "repomap_pure_tests.rs"]
+mod pure_tests;
