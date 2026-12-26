@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+### Added
+
+- **Ten grammars join the repo map, with member descent and honest skips.**
+  The map walks members as well as declarations, and a node it cannot read
+  is reported as a skip rather than silently dropped.
+
+- **Go, Ruby and PHP grammars join the repo map**, on top of the Rust,
+  TypeScript, JavaScript, Python, Java and C/C++ set.
+
+- **Tree-sitter syntax highlighting.** The grammars' shipped `highlights.scm`
+  queries run and their captures normalize into a 13-kind vocabulary.
+  Keywords re-bucket by text (a declaration's `keyword.storage` against a
+  control or modifier's `keyword`) so a theme can color them apart; numbers
+  and SCREAMING_CASE names normalize to their own kinds regardless of
+  capture quirks (the stock rust query's `@constant` regex is broken
+  upstream). First-capture-wins precedence, and a path with no grammar
+  yields plain text.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
